@@ -3,18 +3,51 @@ import {
   Text,
   View,
   Alert,
+  Platform,
   StyleSheet,
   TextInput,
   ScrollView,
   SafeAreaView,
   TouchableOpacity,
 } from 'react-native';
-import { Mqtt, type MqttMessage } from '@ecodevstack/react-native-mqtt-client';
+import {
+  Mqtt,
+  type MqttMessage,
+  type MqttBinaryMessage,
+  type ConnectOptions,
+} from '@ecodevstack/react-native-mqtt-client';
 
 const DEFAULT_BROKER_URL = '';
 const DEFAULT_USERNAME = '';
 const DEFAULT_PASSWORD = '';
 const DEFAULT_TOPIC = '';
+const DEFAULT_WILL_TOPIC = 'mqtt/lwt/status';
+const DEFAULT_WILL_PAYLOAD = 'offline';
+const DEFAULT_KEEP_ALIVE = '5';
+
+// --- Last-Will (LWT) test harness ------------------------------------------
+// Flip AUTO_LWT_TEST to true to make the app connect on launch with a Last-Will
+// set and a short keep-alive, so the will can be validated headlessly:
+//   launch -> auto-connect (with will) -> kill the app -> broker fires the will.
+// The Android emulator reaches the host's loopback via 10.0.2.2; the iOS
+// simulator shares the host network, so localhost works directly.
+const AUTO_LWT_TEST = false;
+const LWT_BROKER_URL =
+  Platform.OS === 'android' ? 'tcp://10.0.2.2:1883' : 'tcp://localhost:1883';
+
+// --- Binary payload test harness -------------------------------------------
+// Flip AUTO_BIN_TEST to true to exercise binary publish + receive headlessly:
+//   on connect, publishBinary a known blob to BIN_PUB_TOPIC (verify exact bytes
+//   from a raw subscriber) and subscribe to BIN_IN_TOPIC; on each binary message
+//   received there, echo the bytes back to BIN_ECHO_TOPIC (proves the receive
+//   path delivers exact bytes). The blob below is [00 01 02 7F 80 FF AA 55].
+const AUTO_BIN_TEST = false;
+const BIN_BROKER_URL =
+  Platform.OS === 'android' ? 'tcp://10.0.2.2:1883' : 'tcp://localhost:1883';
+const BIN_KNOWN_BASE64 = 'AAECf4D/qlU=';
+const BIN_PUB_TOPIC = 'bin/out';
+const BIN_IN_TOPIC = 'bin/in';
+const BIN_ECHO_TOPIC = 'bin/echo';
 
 type MessageFormat = 'text' | 'json';
 
@@ -38,6 +71,9 @@ export default function App() {
   );
   const [logs, setLogs] = useState<string[]>([]);
   const [subscribedTopics, setSubscribedTopics] = useState<string[]>([]);
+  const [willTopic, setWillTopic] = useState(DEFAULT_WILL_TOPIC);
+  const [willPayload, setWillPayload] = useState(DEFAULT_WILL_PAYLOAD);
+  const [keepAlive, setKeepAlive] = useState(DEFAULT_KEEP_ALIVE);
 
   const addLog = useCallback((log: string) => {
     const timestamp = new Date().toLocaleTimeString();
@@ -103,21 +139,110 @@ export default function App() {
     return true;
   }, [isConnected]);
 
+  const connectWithOptions = useCallback(
+    async (url: string, user: string, pass: string, options: ConnectOptions) => {
+      addLog(`Connecting to ${url}...`);
+      if (options.will) {
+        addLog(
+          `↳ will: [${options.will.topic}] "${options.will.payload}" ` +
+            `keepAlive=${options.keepAlive ?? 60}s`
+        );
+      }
+      const res = await Mqtt.connect(url, user, pass, options);
+      console.log(res, 'res=======');
+      addLog(`✅ Connected: response: ${res}`);
+      setIsConnected(true);
+    },
+    [addLog]
+  );
+
+  const buildConnectOptions = useCallback((): ConnectOptions => {
+    const options: ConnectOptions = {};
+    const parsedKeepAlive = parseInt(keepAlive, 10);
+    if (!Number.isNaN(parsedKeepAlive)) {
+      options.keepAlive = parsedKeepAlive;
+    }
+    if (willTopic.trim()) {
+      options.will = {
+        topic: willTopic.trim(),
+        payload: willPayload,
+        qos: 1,
+        retain: false,
+      };
+    }
+    return options;
+  }, [keepAlive, willTopic, willPayload]);
+
   const handleConnect = async () => {
     if (!brokerUrl.trim()) {
       Alert.alert('Error', 'Please enter a broker URL');
       return;
     }
     try {
-      addLog(`Connecting to ${brokerUrl.trim()}...`);
-      const res = await Mqtt.connect(brokerUrl.trim(), username, password);
-      console.log(res, 'res=======');
-      addLog(`✅ Connected: response: ${res}`);
-      setIsConnected(true);
+      await connectWithOptions(
+        brokerUrl.trim(),
+        username,
+        password,
+        buildConnectOptions()
+      );
     } catch (error: any) {
       Alert.alert('Connection Error', error?.message ?? 'Unknown error');
     }
   };
+
+  // Headless LWT validation: auto-connect once on launch with a will set so the
+  // will can be observed firing after the app is killed. No-op unless AUTO_LWT_TEST.
+  useEffect(() => {
+    if (!AUTO_LWT_TEST) return undefined;
+    const timer = setTimeout(() => {
+      setBrokerUrl(LWT_BROKER_URL);
+      connectWithOptions(LWT_BROKER_URL, '', '', {
+        keepAlive: 5,
+        will: {
+          topic: DEFAULT_WILL_TOPIC,
+          payload: DEFAULT_WILL_PAYLOAD,
+          qos: 1,
+          retain: false,
+        },
+      }).catch((e: any) => addLog(`❌ Auto-connect failed: ${e?.message ?? e}`));
+    }, 500);
+    return () => clearTimeout(timer);
+  }, [connectWithOptions, addLog]);
+
+  // Headless binary round-trip validation. No-op unless AUTO_BIN_TEST.
+  useEffect(() => {
+    if (!AUTO_BIN_TEST) return undefined;
+    const recvSub = Mqtt.addListener(
+      'onMqttBinaryMessageReceived',
+      (d: MqttBinaryMessage) => {
+        addLog(`📦 bin recv [${d.topic}]: ${d.base64}`);
+        if (d.topic === BIN_IN_TOPIC) {
+          Mqtt.publishBinary(BIN_ECHO_TOPIC, d.base64, 1)
+            .then(() => addLog(`↩️ echoed to ${BIN_ECHO_TOPIC}`))
+            .catch((e: any) => addLog(`❌ echo failed: ${e?.message ?? e}`));
+        }
+      }
+    );
+    const connSub = Mqtt.addListener('onMqttConnected', () => {
+      Mqtt.subscribe(BIN_IN_TOPIC, 1).catch((e: any) =>
+        addLog(`❌ subscribe failed: ${e?.message ?? e}`)
+      );
+      Mqtt.publishBinary(BIN_PUB_TOPIC, BIN_KNOWN_BASE64, 1)
+        .then(() => addLog(`📤 published binary blob to ${BIN_PUB_TOPIC}`))
+        .catch((e: any) => addLog(`❌ publishBinary failed: ${e?.message ?? e}`));
+    });
+    const timer = setTimeout(() => {
+      setBrokerUrl(BIN_BROKER_URL);
+      connectWithOptions(BIN_BROKER_URL, '', '', { keepAlive: 30 }).catch(
+        (e: any) => addLog(`❌ Auto-connect failed: ${e?.message ?? e}`)
+      );
+    }, 500);
+    return () => {
+      recvSub.remove();
+      connSub.remove();
+      clearTimeout(timer);
+    };
+  }, [connectWithOptions, addLog]);
 
   const handleDisconnect = async () => {
     try {
@@ -264,6 +389,41 @@ export default function App() {
             placeholder="Password (optional)"
             placeholderTextColor="#999"
             secureTextEntry
+            autoCapitalize="none"
+            autoCorrect={false}
+            editable={!isConnected}
+          />
+
+          <Text style={styles.fieldLabel}>Keep-Alive (seconds)</Text>
+          <TextInput
+            style={styles.input}
+            value={keepAlive}
+            onChangeText={setKeepAlive}
+            placeholder="60"
+            placeholderTextColor="#999"
+            keyboardType="number-pad"
+            editable={!isConnected}
+          />
+
+          <Text style={styles.fieldLabel}>Will Topic (LWT)</Text>
+          <TextInput
+            style={styles.input}
+            value={willTopic}
+            onChangeText={setWillTopic}
+            placeholder="Leave empty to disable Last-Will"
+            placeholderTextColor="#999"
+            autoCapitalize="none"
+            autoCorrect={false}
+            editable={!isConnected}
+          />
+
+          <Text style={styles.fieldLabel}>Will Payload</Text>
+          <TextInput
+            style={styles.input}
+            value={willPayload}
+            onChangeText={setWillPayload}
+            placeholder="offline"
+            placeholderTextColor="#999"
             autoCapitalize="none"
             autoCorrect={false}
             editable={!isConnected}

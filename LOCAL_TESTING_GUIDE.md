@@ -1,8 +1,65 @@
 # Local Testing Guide
 
-Test `@ecodevstack/react-native-mqtt-client` locally before publishing to npm using [yalc](https://github.com/wclr/yalc).
+Use `@ecodevstack/react-native-mqtt-client` locally (without publishing to npm).
+Two options: a **tarball** (recommended for Expo apps using pnpm) or **yalc**.
 
-## Prerequisites
+---
+
+## Option A — tarball (recommended for Expo + pnpm)
+
+This is the simplest way to drop the package into another Expo app.
+
+### 1. Build the tarball (in this repo)
+
+```bash
+corepack yarn install        # first time only
+corepack yarn prepare        # builds lib/ + the Expo config plugin
+npm pack --ignore-scripts     # -> ecodevstack-react-native-mqtt-client-<version>.tgz
+```
+
+A prebuilt tarball already lives at the repo root:
+`ecodevstack-react-native-mqtt-client-0.3.3-lwt.2.tgz`.
+
+### 2. Install it in your Expo app
+
+```bash
+cd /path/to/your-expo-app
+pnpm add /abs/path/to/ecodevstack-react-native-mqtt-client-0.3.3-lwt.2.tgz
+```
+
+> Works with `node-linker=hoisted`. The package name is unchanged,
+> so imports stay `@ecodevstack/react-native-mqtt-client`.
+
+### 3. Register the config plugin (Expo)
+
+In `app.json` / `app.config.js`:
+
+```json
+{ "expo": { "plugins": ["@ecodevstack/react-native-mqtt-client"] } }
+```
+
+The plugin adds Android `INTERNET` / `ACCESS_NETWORK_STATE` / `WAKE_LOCK` and the
+iOS ATS exception needed for plaintext `tcp://` brokers on `:1883`.
+
+### 4. Prebuild + run (dev build — New Architecture)
+
+```bash
+npx expo prebuild --clean
+pnpm expo run:android     # and / or
+pnpm expo run:ios
+```
+
+### Updating the package
+
+After changing the library, re-run step 1, then in the app bump to the new tarball
+(the `-lwt.N` suffix changes), e.g. `pnpm add /abs/path/...-lwt.3.tgz`, and
+`npx expo prebuild --clean` again.
+
+---
+
+## Option B — yalc (live updates while developing)
+
+Requires [yalc](https://github.com/wclr/yalc):
 
 ```bash
 npm install -g yalc
