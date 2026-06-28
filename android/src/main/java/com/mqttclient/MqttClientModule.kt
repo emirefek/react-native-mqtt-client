@@ -1,8 +1,10 @@
 package com.mqttclient
 
+import android.util.Base64
 import com.facebook.react.bridge.Arguments
 import com.facebook.react.bridge.Promise
 import com.facebook.react.bridge.ReactApplicationContext
+import com.facebook.react.bridge.ReadableMap
 import com.facebook.react.bridge.WritableMap
 import com.facebook.react.modules.core.DeviceEventManagerModule
 import org.eclipse.paho.client.mqttv3.IMqttActionListener
@@ -45,23 +47,69 @@ class MqttClientModule(private val reactContext: ReactApplicationContext) :
     }
   }
 
-  override fun connect(brokerUrl: String, username: String, password: String, promise: Promise) {
+  override fun connect(
+    brokerUrl: String,
+    username: String,
+    password: String,
+    options: ReadableMap,
+    promise: Promise
+  ) {
     try {
-      val clientId = "ReactNativeMqtt_" + UUID.randomUUID().toString().substring(0, 8)
+      val clientId =
+        if (options.hasKey("clientId") && !options.isNull("clientId") &&
+          !options.getString("clientId").isNullOrEmpty()
+        ) {
+          options.getString("clientId")!!
+        } else {
+          "ReactNativeMqtt_" + UUID.randomUUID().toString().substring(0, 8)
+        }
       val persistence = MemoryPersistence()
 
       mqttClient = MqttAsyncClient(brokerUrl, clientId, persistence)
 
-      val options = MqttConnectOptions().apply {
-        isCleanSession = true
+      val connectOptions = MqttConnectOptions().apply {
+        isCleanSession =
+          if (options.hasKey("cleanSession") && !options.isNull("cleanSession")) {
+            options.getBoolean("cleanSession")
+          } else {
+            true
+          }
         connectionTimeout = 30
-        keepAliveInterval = 60
+        keepAliveInterval =
+          if (options.hasKey("keepAlive") && !options.isNull("keepAlive")) {
+            options.getDouble("keepAlive").toInt()
+          } else {
+            60
+          }
         isAutomaticReconnect = true
         if (username.isNotEmpty()) {
           userName = username
         }
         if (password.isNotEmpty()) {
           setPassword(password.toCharArray())
+        }
+
+        // Last-Will-and-Testament: registered with the broker at CONNECT time and
+        // published by the broker if this client disconnects ungracefully.
+        if (options.hasKey("will") && !options.isNull("will")) {
+          val will = options.getMap("will")
+          val willTopic = will?.getString("topic")
+          if (will != null && !willTopic.isNullOrEmpty()) {
+            val willPayload = will.getString("payload") ?: ""
+            val willQos =
+              if (will.hasKey("qos") && !will.isNull("qos")) {
+                will.getDouble("qos").toInt()
+              } else {
+                0
+              }
+            val willRetain =
+              if (will.hasKey("retain") && !will.isNull("retain")) {
+                will.getBoolean("retain")
+              } else {
+                false
+              }
+            setWill(willTopic, willPayload.toByteArray(), willQos, willRetain)
+          }
         }
       }
 
@@ -74,11 +122,21 @@ class MqttClientModule(private val reactContext: ReactApplicationContext) :
         }
 
         override fun messageArrived(topic: String?, message: MqttMessage?) {
+          // String event (UTF-8) - existing behaviour.
           val params = Arguments.createMap().apply {
             putString("topic", topic ?: "")
             putString("message", message?.toString() ?: "")
           }
           sendEvent("onMqttMessageReceived", params)
+
+          // Binary event - the exact raw bytes, base64-encoded so JS can
+          // recover them without UTF-8 corruption.
+          val payload = message?.payload ?: ByteArray(0)
+          val binParams = Arguments.createMap().apply {
+            putString("topic", topic ?: "")
+            putString("base64", Base64.encodeToString(payload, Base64.NO_WRAP))
+          }
+          sendEvent("onMqttBinaryMessageReceived", binParams)
         }
 
         override fun deliveryComplete(token: IMqttDeliveryToken?) {
@@ -86,7 +144,7 @@ class MqttClientModule(private val reactContext: ReactApplicationContext) :
         }
       })
 
-      mqttClient?.connect(options, null, object : IMqttActionListener {
+      mqttClient?.connect(connectOptions, null, object : IMqttActionListener {
         override fun onSuccess(asyncActionToken: IMqttToken?) {
           val params = Arguments.createMap().apply {
             putString("message", "Connected to $brokerUrl")
@@ -216,6 +274,39 @@ class MqttClientModule(private val reactContext: ReactApplicationContext) :
           promise.reject("MQTT_PUBLISH_ERROR", errorMsg, exception)
         }
       })
+    } catch (e: MqttException) {
+      promise.reject("MQTT_PUBLISH_ERROR", e.message, e)
+    }
+  }
+
+  override fun publishBinary(topic: String, base64Payload: String, qos: Double, promise: Promise) {
+    try {
+      if (mqttClient == null || !mqttClient!!.isConnected) {
+        promise.reject("MQTT_PUBLISH_ERROR", "Client is not connected")
+        return
+      }
+
+      // base64 is only the JS->native transport; the wire carries raw bytes.
+      val bytes = Base64.decode(base64Payload, Base64.NO_WRAP)
+
+      val mqttMessage = MqttMessage().apply {
+        payload = bytes
+        this.qos = qos.toInt()
+        isRetained = false
+      }
+
+      mqttClient?.publish(topic, mqttMessage, null, object : IMqttActionListener {
+        override fun onSuccess(asyncActionToken: IMqttToken?) {
+          promise.resolve("Message published to $topic")
+        }
+
+        override fun onFailure(asyncActionToken: IMqttToken?, exception: Throwable?) {
+          val errorMsg = exception?.message ?: "Publish failed"
+          promise.reject("MQTT_PUBLISH_ERROR", errorMsg, exception)
+        }
+      })
+    } catch (e: IllegalArgumentException) {
+      promise.reject("MQTT_PUBLISH_ERROR", "Invalid base64 payload: ${e.message}", e)
     } catch (e: MqttException) {
       promise.reject("MQTT_PUBLISH_ERROR", e.message, e)
     }

@@ -54,6 +54,7 @@
 {
   return @[
     @"onMqttConnected", @"onMqttDisconnected", @"onMqttMessageReceived",
+    @"onMqttBinaryMessageReceived",
     @"onMqttError", @"onMqttSubscribed", @"onMqttUnsubscribed"
   ];
 }
@@ -111,6 +112,7 @@
 - (void)connect:(NSString *)brokerUrl
        username:(NSString *)username
        password:(NSString *)password
+        options:(NSDictionary *)options
         resolve:(RCTPromiseResolveBlock)resolve
          reject:(RCTPromiseRejectBlock)reject
 {
@@ -118,6 +120,7 @@
     @"brokerUrl": brokerUrl,
     @"username":  username ?: @"",
     @"password":  password ?: @"",
+    @"options":   options ?: @{},
     @"resolve":   resolve,
     @"reject":    reject
   };
@@ -129,6 +132,7 @@
   NSString *brokerUrl = params[@"brokerUrl"];
   NSString *username  = params[@"username"];
   NSString *password  = params[@"password"];
+  NSDictionary *options = [params[@"options"] isKindOfClass:[NSDictionary class]] ? params[@"options"] : @{};
   RCTPromiseResolveBlock resolve = params[@"resolve"];
   RCTPromiseRejectBlock  reject  = params[@"reject"];
 
@@ -156,8 +160,14 @@
     NSArray *parts = [host componentsSeparatedByString:@":"];
     if (parts.count > 1) { host = parts[0]; port = [parts[1] integerValue]; }
 
-    NSString *clientId = [NSString stringWithFormat:@"ReactNativeMqtt_%@",
-                          [[NSUUID UUID].UUIDString substringToIndex:8]];
+    NSString *optClientId = [options[@"clientId"] isKindOfClass:[NSString class]] ? options[@"clientId"] : nil;
+    NSString *clientId = (optClientId.length > 0)
+        ? optClientId
+        : [NSString stringWithFormat:@"ReactNativeMqtt_%@",
+           [[NSUUID UUID].UUIDString substringToIndex:8]];
+
+    NSNumber *keepAliveNum   = [options[@"keepAlive"] isKindOfClass:[NSNumber class]] ? options[@"keepAlive"] : nil;
+    NSNumber *cleanSessionNum = [options[@"cleanSession"] isKindOfClass:[NSNumber class]] ? options[@"cleanSession"] : nil;
 
     MQTTCFSocketTransport *transport = [[MQTTCFSocketTransport alloc] init];
     transport.host = host;
@@ -169,8 +179,25 @@
     _session.transport         = transport;
     _session.delegate          = self;
     _session.clientId          = clientId;
-    _session.keepAliveInterval = 60;
-    _session.cleanSessionFlag  = YES;
+    _session.keepAliveInterval = keepAliveNum ? keepAliveNum.intValue : 60;
+    _session.cleanSessionFlag  = cleanSessionNum ? cleanSessionNum.boolValue : YES;
+
+    // Last-Will-and-Testament: published by the broker if this client
+    // disconnects ungracefully (network cut / app killed without DISCONNECT).
+    NSDictionary *will = [options[@"will"] isKindOfClass:[NSDictionary class]] ? options[@"will"] : nil;
+    if (will) {
+      NSString *willTopic = [will[@"topic"] isKindOfClass:[NSString class]] ? will[@"topic"] : nil;
+      if (willTopic.length > 0) {
+        NSString *willPayload = [will[@"payload"] isKindOfClass:[NSString class]] ? will[@"payload"] : @"";
+        NSNumber *willQosNum    = [will[@"qos"] isKindOfClass:[NSNumber class]] ? will[@"qos"] : nil;
+        NSNumber *willRetainNum  = [will[@"retain"] isKindOfClass:[NSNumber class]] ? will[@"retain"] : nil;
+        _session.willFlag       = YES;
+        _session.willTopic      = willTopic;
+        _session.willMsg        = [willPayload dataUsingEncoding:NSUTF8StringEncoding];
+        _session.willQoS        = willQosNum ? (MQTTQosLevel)willQosNum.intValue : MQTTQosLevelAtMostOnce;
+        _session.willRetainFlag = willRetainNum ? willRetainNum.boolValue : NO;
+      }
+    }
 
     if (username.length > 0) _session.userName = username;
     if (password.length > 0) _session.password  = password;
@@ -268,6 +295,22 @@
   }];
 }
 
+- (void)publishBinary:(NSString *)topic base64Payload:(NSString *)base64Payload qos:(double)qos resolve:(RCTPromiseResolveBlock)resolve reject:(RCTPromiseRejectBlock)reject
+{
+  if (_session == nil || _session.status != MQTTSessionStatusConnected) {
+    reject(@"MQTT_PUBLISH_ERROR", @"Client is not connected", nil); return;
+  }
+  // base64 is only the JS->native transport; the wire carries raw bytes.
+  NSData *data = [[NSData alloc] initWithBase64EncodedString:(base64Payload ?: @"") options:0];
+  if (data == nil) {
+    reject(@"MQTT_PUBLISH_ERROR", @"Invalid base64 payload", nil); return;
+  }
+  [_session publishData:data onTopic:topic retain:NO qos:(MQTTQosLevel)(int)qos publishHandler:^(NSError *error) {
+    if (error) { reject(@"MQTT_PUBLISH_ERROR", error.localizedDescription, error); }
+    else { resolve([NSString stringWithFormat:@"Message published to %@", topic]); }
+  }];
+}
+
 #pragma mark - MQTTSessionDelegate
 
 - (void)handleEvent:(MQTTSession *)session event:(MQTTSessionEvent)eventCode error:(NSError *)error
@@ -307,11 +350,18 @@
 - (void)newMessage:(MQTTSession *)session data:(NSData *)data onTopic:(NSString *)topic
                qos:(MQTTQosLevel)qos retained:(BOOL)retained mid:(unsigned int)mid
 {
+  // String event (UTF-8) - existing behaviour (nil for non-UTF-8 binary).
   NSString *payload = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+  // Binary event - exact raw bytes, base64-encoded so JS can recover them.
+  NSString *base64 = [data base64EncodedStringWithOptions:0];
   dispatch_async(dispatch_get_main_queue(), ^{
     [self sendMqttEvent:@"onMqttMessageReceived" body:@{
       @"topic":   topic   ?: @"",
       @"message": payload ?: @""
+    }];
+    [self sendMqttEvent:@"onMqttBinaryMessageReceived" body:@{
+      @"topic":  topic  ?: @"",
+      @"base64": base64 ?: @""
     }];
   });
 }

@@ -96,6 +96,40 @@ try {
 
 > Pass empty strings (`''`) for `username` and `password` to connect anonymously.
 
+### Connection options (Last-Will, keep-alive, client ID)
+
+`connect` accepts an optional fourth `options` argument. All fields are optional
+and backward compatible — omitting `options` keeps the previous behaviour.
+
+```ts
+await Mqtt.connect('tcp://broker.hivemq.com:1883', '', '', {
+  clientId: 'device-42',     // stable id (needed for persistent sessions)
+  keepAlive: 5,              // seconds; the will fires after ~1.5× this of silence
+  cleanSession: true,        // false resumes a persistent session keyed by clientId
+  will: {
+    topic: 'devices/device-42/status',
+    payload: 'offline',
+    qos: 1,                  // 0 | 1 | 2 (default 0)
+    retain: false,           // default false
+  },
+});
+```
+
+A **Last-Will-and-Testament (LWT)** message is registered with the broker at
+connect time and published automatically by the broker if the connection drops
+**ungracefully** — the app is killed, the device loses network, or the process
+crashes without a clean `disconnect()`. This lets a backend detect a device
+going offline almost instantly (within roughly `keepAlive × 1.5` seconds, or
+immediately if the socket closes). A clean `Mqtt.disconnect()` does **not**
+trigger the will.
+
+| Option | Type | Default | Description |
+| --- | --- | --- | --- |
+| `clientId` | `string` | random `ReactNativeMqtt_xxxxxxxx` | Client identifier presented to the broker |
+| `keepAlive` | `number` | `60` | Keep-alive interval in seconds |
+| `cleanSession` | `boolean` | `true` | Start a clean session (`false` resumes a persistent one) |
+| `will` | `{ topic, payload, qos?, retain? }` | _none_ | Last-Will message; omit to disable |
+
 ### Subscribe to a Topic
 
 ```ts
@@ -111,6 +145,36 @@ await Mqtt.publish('sensors/temperature', '22.5', 1);
 // JSON payload
 await Mqtt.publish('devices/status', JSON.stringify({ online: true }), 1);
 ```
+
+### Publish / receive binary payloads
+
+For raw binary (e.g. compact little-endian structs) use `publishBinary` and the
+`onMqttBinaryMessageReceived` event. React Native Codegen can't pass
+`ArrayBuffer`/`Uint8Array` across the bridge, so bytes are handed over as
+**base64 only at the JS↔native boundary** — native decodes/encodes, and the MQTT
+wire carries the exact raw bytes (base64 never touches the network).
+
+```ts
+import { Buffer } from 'buffer'; // or any base64 helper
+
+// Publish raw bytes
+const frame = Uint8Array.from([0x00, 0x01, 0xff, 0x80]);
+await Mqtt.publishBinary(
+  'devices/device-42/ingest',
+  Buffer.from(frame).toString('base64'),
+  1 // QoS (default 1)
+);
+
+// Receive raw bytes (fires for every message, alongside onMqttMessageReceived)
+Mqtt.addListener('onMqttBinaryMessageReceived', (d) => {
+  const bytes = Buffer.from(d.base64, 'base64'); // exact payload bytes
+  console.log(d.topic, bytes);
+});
+```
+
+> `onMqttMessageReceived` (UTF-8 string) still fires too — use whichever fits the
+> topic. Binary payloads will look corrupted as a string; that's expected, read
+> them via `onMqttBinaryMessageReceived`.
 
 ### Unsubscribe from a Topic
 
@@ -171,7 +235,7 @@ useEffect(() => {
 
 ## API Reference
 
-### `Mqtt.connect(brokerUrl, username, password)`
+### `Mqtt.connect(brokerUrl, username, password, options?)`
 
 Connects to an MQTT broker.
 
@@ -180,6 +244,7 @@ Connects to an MQTT broker.
 | `brokerUrl` | `string` | Broker URL (e.g. `tcp://broker.hivemq.com:1883`) |
 | `username` | `string` | Username for authentication (empty string for anonymous) |
 | `password` | `string` | Password for authentication (empty string for anonymous) |
+| `options` | `ConnectOptions` _(optional)_ | `clientId`, `keepAlive`, `cleanSession`, and `will` — see [Connection options](#connection-options-last-will-keep-alive-client-id) |
 
 **Returns:** `Promise<string>` — resolves with a success message, rejects on failure.
 
@@ -232,6 +297,21 @@ Publishes a message to an MQTT topic.
 
 ---
 
+### `Mqtt.publishBinary(topic, base64Payload, qos?)`
+
+Publishes a raw binary payload. The bytes are passed as base64 (a Codegen
+limitation); native decodes them and publishes the exact raw bytes.
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `topic` | `string` | The MQTT topic to publish to |
+| `base64Payload` | `string` | The payload bytes, base64-encoded |
+| `qos` | `number` | QoS level: `0`, `1`, or `2`. Default: `1` |
+
+**Returns:** `Promise<string>`
+
+---
+
 ### `Mqtt.addListener(eventName, callback)`
 
 Registers a listener for MQTT events. Returns an `EmitterSubscription` — call `.remove()` to unregister.
@@ -240,7 +320,8 @@ Registers a listener for MQTT events. Returns an `EmitterSubscription` — call 
 | --- | --- | --- |
 | `onMqttConnected` | `{ message: string }` | Fired when connected to the broker |
 | `onMqttDisconnected` | `{ message: string }` | Fired when disconnected |
-| `onMqttMessageReceived` | `{ topic: string, message: string }` | Fired when a message is received |
+| `onMqttMessageReceived` | `{ topic: string, message: string }` | Fired when a message is received (UTF-8 string) |
+| `onMqttBinaryMessageReceived` | `{ topic: string, base64: string }` | Fired for every message with the raw bytes base64-encoded |
 | `onMqttError` | `{ error: string }` | Fired on connection or protocol error |
 | `onMqttSubscribed` | `{ topic: string }` | Fired after successful subscribe |
 | `onMqttUnsubscribed` | `{ topic: string }` | Fired after successful unsubscribe |
@@ -255,6 +336,7 @@ type MqttEvent =
   | 'onMqttConnected'
   | 'onMqttDisconnected'
   | 'onMqttMessageReceived'
+  | 'onMqttBinaryMessageReceived'
   | 'onMqttError'
   | 'onMqttSubscribed'
   | 'onMqttUnsubscribed';
@@ -263,6 +345,28 @@ type MqttEvent =
 interface MqttMessage {
   topic: string;
   message: string;
+}
+
+// Payload shape for onMqttBinaryMessageReceived (raw bytes, base64-encoded)
+interface MqttBinaryMessage {
+  topic: string;
+  base64: string;
+}
+
+// Optional 4th argument to connect()
+interface ConnectOptions {
+  clientId?: string;
+  keepAlive?: number; // seconds
+  cleanSession?: boolean;
+  will?: MqttWill;
+}
+
+// Last-Will-and-Testament message
+interface MqttWill {
+  topic: string;
+  payload: string;
+  qos?: 0 | 1 | 2; // default 0
+  retain?: boolean; // default false
 }
 ```
 
